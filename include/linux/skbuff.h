@@ -40,6 +40,8 @@
 #include <net/dropreason-core.h>
 #include <net/netmem.h>
 
+struct bpf_uthread_ctx;
+
 /**
  * DOC: skb checksums
  *
@@ -972,6 +974,9 @@ struct sk_buff {
 	/* private: */
 	__u8			__pkt_type_offset[0];
 	/* public: */
+	/* Causal context captured at allocation and preserved by clones. */
+	struct bpf_uthread_ctx	*uthread_context_ptr;
+	__u8			uthread_context_valid;
 	__u8			pkt_type:3; /* see PKT_TYPE_MAX */
 	__u8			ignore_df:1;
 	__u8			dst_pending_confirm:1;

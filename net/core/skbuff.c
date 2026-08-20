@@ -399,6 +399,10 @@ static inline void __finalize_skb_around(struct sk_buff *skb, void *data,
 	refcount_set(&skb->users, 1);
 	skb->head = data;
 	skb->data = data;
+#ifdef CONFIG_BPF_SYSCALL
+	skb->uthread_context_ptr = current->uthread_context_ptr;
+	skb->uthread_context_valid = current->uthread_context_ptr->valid;
+#endif
 	skb_reset_tail_pointer(skb);
 	skb_set_end_offset(skb, size);
 	skb->mac_header = (typeof(skb->mac_header))~0U;
