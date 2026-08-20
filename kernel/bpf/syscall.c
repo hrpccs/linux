@@ -3318,6 +3318,7 @@ void bpf_tramp_link_init(struct bpf_tramp_link *link, enum bpf_link_type type,
 	bpf_link_init(&link->link, type, ops, prog, attach_type);
 	link->node.link = &link->link;
 	link->node.cookie = cookie;
+	link->node.guard_bit = -1;	/* not guarded by default (0 is a valid bit) */
 }
 
 static void bpf_link_free_id(int id)
@@ -3636,6 +3637,8 @@ static void bpf_tracing_link_release(struct bpf_link *link)
 	/* tgt_prog is NULL if target is a kernel function */
 	if (tr_link->tgt_prog)
 		bpf_prog_put(tr_link->tgt_prog);
+	if (tr_link->link.node.guard_prog)
+		bpf_prog_put(tr_link->link.node.guard_prog);
 }
 
 static void bpf_tracing_link_dealloc(struct bpf_link *link)
@@ -3690,7 +3693,8 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 				   int tgt_prog_fd,
 				   u32 btf_id,
 				   u64 bpf_cookie,
-				   enum bpf_attach_type attach_type)
+				   enum bpf_attach_type attach_type,
+				   u64 flags)
 {
 	struct bpf_link_primer link_primer;
 	struct bpf_prog *tgt_prog = NULL;
@@ -3722,6 +3726,20 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 		}
 		break;
 	default:
+		err = -EINVAL;
+		goto out_put_prog;
+	}
+
+	/* Only BPF_F_GUARDED is meaningful on a tracing link; reject the rest. */
+	if (flags & ~BPF_F_GUARDED) {
+		err = -EINVAL;
+		goto out_put_prog;
+	}
+	/* A guard decides BEFORE the body whether to run it; that only makes sense
+	 * on FENTRY.  Reject guarding FEXIT / FMOD_RET / others (skip-after-run is
+	 * nonsensical and FMOD_RET would change policy control flow). */
+	if ((flags & BPF_F_GUARDED) &&
+	    prog->expected_attach_type != BPF_TRACE_FENTRY) {
 		err = -EINVAL;
 		goto out_put_prog;
 	}
@@ -3760,6 +3778,45 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 	}
 	bpf_tramp_link_init(&link->link, BPF_LINK_TYPE_TRACING,
 			    &bpf_tracing_link_lops, prog, attach_type, bpf_cookie);
+	link->link.node.flags = (u32)(flags & BPF_F_GUARDED);
+	link->link.node.guard_bit = -1;
+	link->link.node.guard_prog = NULL;
+	/* PER-LINK guarded attach (guard-program form): when BPF_F_GUARDED is set,
+	 * bpf_cookie's low 32 bits carry a guard_prog_fd — a verifier-checked,
+	 * JIT'd BPF program returning 0/1. The trampoline calls it before this
+	 * link's fentry body and skips the body if it returns 0. */
+	if (flags & BPF_F_GUARDED) {
+		struct bpf_prog *gp = bpf_prog_get((u32)bpf_cookie);
+
+		if (IS_ERR(gp)) {
+			kfree(link);
+			return PTR_ERR(gp);
+		}
+		/* SECURITY: the guard is re-JIT'd body-only into the trampoline, so
+		 * the pure-predicate restrictions (bpf_check_guard_predicate: r0..r5,
+		 * no calls/stores, single exit, etc.) MUST hold.  Those are enforced
+		 * at LOAD time ONLY for BPF_TRACE_GUARD progs; an attacker could pass
+		 * any prog fd here and bypass them.  Reject anything that is not a
+		 * BPF_TRACE_GUARD program. */
+		if (gp->expected_attach_type != BPF_TRACE_GUARD) {
+			bpf_prog_put(gp);
+			kfree(link);
+			return -EINVAL;
+		}
+		/* The guard's trusted MEM loads (0x79, no PROBE_MEM) were verified
+		 * against ITS OWN attach target at load time.  The trampoline inlines
+		 * the guard at THIS link's fentry target, so the two targets must be
+		 * the same function (and the same first argument type); otherwise a
+		 * guard verified against a pointer-arg target could be inlined at a
+		 * target whose first argument is not a pointer, and the bare MEM load
+		 * would dereference garbage -> kernel oops. */
+		if (gp->aux->attach_btf_id != prog->aux->attach_btf_id) {
+			bpf_prog_put(gp);
+			kfree(link);
+			return -EINVAL;
+		}
+		link->link.node.guard_prog = gp;
+	}
 
 	if (prog->expected_attach_type == BPF_TRACE_FSESSION) {
 		link->fexit.link = &link->link.link;
@@ -4374,7 +4431,7 @@ static int bpf_raw_tp_link_attach(struct bpf_prog *prog,
 			tp_name = prog->aux->attach_func_name;
 			break;
 		}
-		return bpf_tracing_prog_attach(prog, 0, 0, 0, attach_type);
+		return bpf_tracing_prog_attach(prog, 0, 0, 0, attach_type, 0);
 	case BPF_PROG_TYPE_RAW_TRACEPOINT:
 	case BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE:
 		if (strncpy_from_user(buf, user_tp_name, sizeof(buf) - 1) < 0)
@@ -5876,7 +5933,8 @@ static int link_create(union bpf_attr *attr, bpfptr_t uattr)
 					      attr->link_create.target_fd,
 					      attr->link_create.target_btf_id,
 					      attr->link_create.tracing.cookie,
-					      attr->link_create.attach_type);
+					      attr->link_create.attach_type,
+					      attr->link_create.flags);
 		break;
 	case BPF_PROG_TYPE_LSM:
 	case BPF_PROG_TYPE_TRACING:
@@ -5898,7 +5956,8 @@ static int link_create(union bpf_attr *attr, bpfptr_t uattr)
 						      attr->link_create.target_fd,
 						      attr->link_create.target_btf_id,
 						      attr->link_create.tracing.cookie,
-						      attr->link_create.attach_type);
+						      attr->link_create.attach_type,
+						      attr->link_create.flags);
 		break;
 	case BPF_PROG_TYPE_FLOW_DISSECTOR:
 	case BPF_PROG_TYPE_SK_LOOKUP:

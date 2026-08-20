@@ -704,6 +704,21 @@ static int bpf_trampoline_update(struct bpf_trampoline *tr, bool lock_direct_mut
 	if (ip_arg)
 		tr->flags |= BPF_TRAMP_F_IP_ARG;
 
+	/* Guarded attach: if any attached link carries BPF_F_GUARDED, the arch
+	 * trampoline emits a per-task predicate before the fentry body. Re-derived
+	 * from the nodes each (re)generate, so it survives the flags reset above.
+	 */
+	{
+		int k, n;
+
+		for (k = 0; k < BPF_TRAMP_MAX && !(tr->flags & BPF_TRAMP_F_GUARDED); k++)
+			for (n = 0; n < tnodes[k].nr_nodes; n++)
+				if (tnodes[k].nodes[n]->flags & BPF_F_GUARDED) {
+					tr->flags |= BPF_TRAMP_F_GUARDED;
+					break;
+				}
+	}
+
 #ifdef CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS
 again:
 	if (tr->flags & BPF_TRAMP_F_CALL_ORIG) {

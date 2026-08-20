@@ -783,16 +783,29 @@ bool bpf_has_frame_pointer(unsigned long ip)
 const struct exception_table_entry *search_bpf_extables(unsigned long addr)
 {
 	const struct exception_table_entry *e = NULL;
-	struct bpf_prog *prog;
+	struct bpf_ksym *ksym;
 
 	rcu_read_lock();
-	prog = bpf_prog_ksym_find(addr);
-	if (!prog)
-		goto out;
-	if (!prog->aux->num_exentries)
+	ksym = bpf_ksym_find(addr);
+	if (!ksym)
 		goto out;
 
-	e = search_extable(prog->aux->extable, prog->aux->num_exentries, addr);
+	/* Generic per-ksym extable (e.g. a guarded-attach trampoline image that
+	 * carries its own extable for inline PROBE_MEM reads). */
+	if (ksym->num_exentries) {
+		e = search_extable(ksym->extable, ksym->num_exentries, addr);
+		goto out;
+	}
+
+	/* Legacy BPF-prog path: extable on prog->aux. */
+	if (ksym->prog) {
+		struct bpf_prog *prog = container_of(ksym, struct bpf_prog_aux,
+						     ksym)->prog;
+
+		if (prog->aux->num_exentries)
+			e = search_extable(prog->aux->extable,
+					   prog->aux->num_exentries, addr);
+	}
 out:
 	rcu_read_unlock();
 	return e;

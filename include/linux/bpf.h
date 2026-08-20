@@ -1267,6 +1267,10 @@ struct btf_func_model {
  * Incompatible with FENTRY usage, overloads @func_addr argument.
  */
 #define BPF_TRAMP_F_INDIRECT		BIT(8)
+/* Guarded attach: emit a per-task predicate (read current->bpf_guard_ptr then
+ * its valid byte) before the fentry body; skip the body when not active.
+ */
+#define BPF_TRAMP_F_GUARDED		BIT(9)
 
 /* Each call __bpf_prog_enter + call bpf_func + call __bpf_prog_exit is ~50
  * bytes on x86.
@@ -1354,6 +1358,12 @@ struct bpf_ksym {
 	bool			 prog;
 	u32			 fp_start;
 	u32			 fp_end;
+	/* Optional exception table for this image (BPF prog or trampoline).
+	 * Searched by search_bpf_extables() so a faulting load inside the image
+	 * (e.g. a guarded-attach inline PROBE_MEM read in a trampoline) is caught
+	 * and fixed up instead of oopsing. NULL/0 when the image has none. */
+	const struct exception_table_entry *extable;
+	int				 num_exentries;
 };
 
 enum bpf_tramp_prog_type {
@@ -1966,6 +1976,9 @@ struct bpf_tramp_node {
 	struct bpf_link *link;
 	struct hlist_node tramp_hlist;
 	u64 cookie;
+	u32 flags;			/* BPF_F_* carried by this link (e.g. BPF_F_GUARDED) */
+	int guard_bit;			/* per-link guard bit index (PER-LINK gating), -1 if not guarded */
+	struct bpf_prog *guard_prog;	/* verifier-JIT'd guard prog (returns 0/1), gates this link */
 };
 
 struct bpf_tramp_link {

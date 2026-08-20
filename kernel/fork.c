@@ -166,6 +166,14 @@ int lockdep_tasklist_lock_is_held(void)
 EXPORT_SYMBOL_GPL(lockdep_tasklist_lock_is_held);
 #endif /* #ifdef CONFIG_PROVE_RCU */
 
+/*
+ * Shared null context record: every task's uthread_context_ptr points here until
+ * it enrolls (so the inline guard's trusted read always hits a valid page).
+ * valid=0 => unenrolled => guard returns 0 => kernel body skipped.
+ */
+struct bpf_uthread_ctx bpf_uthread_null_ctx;
+EXPORT_SYMBOL_GPL(bpf_uthread_null_ctx);
+
 int nr_processes(void)
 {
 	int cpu;
@@ -1013,6 +1021,12 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 #ifdef CONFIG_BPF_SYSCALL
 	RCU_INIT_POINTER(tsk->bpf_storage, NULL);
 	tsk->bpf_ctx = NULL;
+	/* child must not inherit the parent's guarded-attach enrollment bits */
+	tsk->bpf_guard_bits = 0;
+	/* child starts pointing at the shared null record (valid=0).  NEVER NULL:
+	 * the typed pointer is read by the inline guard as a trusted load (no
+	 * extable), so a NULL would fault.  Enrollment repoints it at the slot. */
+	tsk->uthread_context_ptr = &bpf_uthread_null_ctx;
 #endif
 	return tsk;
 

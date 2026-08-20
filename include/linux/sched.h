@@ -823,6 +823,25 @@ struct kmap_ctrl {
 #endif
 };
 
+/*
+ * Per-task user/kernel shared context record (guarded-attach "context slab").
+ * The app mmap's its slot and writes {valid, gen, trace_id, span_id}; an inline
+ * BPF guard reads ->valid to gate a kernel-layer probe before the entry tax.
+ * 64 bytes to match the slab slot size; valid is byte 0 (the cheap predicate).
+ */
+struct bpf_uthread_ctx {
+	__u8			valid;		/* relevance gate (0 = skip body) */
+	__u8			gen;
+	__u8			trace_id[16];
+	__u8			span_id[8];
+	__u8			_pad[38];	/* pad to 64 */
+};
+
+/* Shared zeroed null record: every task's uthread_context_ptr points here until
+ * it enrolls (set at fork and cleared on exec), so the inline guard's trusted
+ * read always hits a valid page (valid=0 => unenrolled => skip). */
+extern struct bpf_uthread_ctx bpf_uthread_null_ctx;
+
 struct task_struct {
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	/*
@@ -1604,6 +1623,22 @@ struct task_struct {
 	struct bpf_local_storage __rcu	*bpf_storage;
 	/* Used for BPF run context */
 	struct bpf_run_ctx		*bpf_ctx;
+	/* Guarded-attach per-task enrollment bitmask. Each bit i = "this task is
+	 * enrolled for the i-th guarded link on the trampoline". Read inline by
+	 * the BPF trampoline JIT before the fentry body. 0 => no guarded body runs.
+	 */
+	u64				bpf_guard_bits;
+	/*
+	 * Guarded-attach shared-context pointer: kernel virtual address of this
+	 * task's slot in the app/kernel shared "context slab" (a kernel-owned,
+	 * user-mapped page set up at enrollment).  An inline BPF guard predicate
+	 * dereferences it directly to read a relevance byte the application wrote
+	 * (no probe_read, no helper, no run-ctx).  TYPED so the verifier trusts the
+	 * deref (0x79, no PROBE_MEM/bounds-check/extable).  MUST never be NULL:
+	 * fork points it at a shared zeroed "null record" (valid=0); enrollment
+	 * repoints it at the task's slab slot.
+	 */
+	struct bpf_uthread_ctx		*uthread_context_ptr;
 #endif
 	/* Used by BPF for per-TASK xdp storage */
 	struct bpf_net_context		*bpf_net_context;

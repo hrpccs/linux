@@ -1134,6 +1134,10 @@ int begin_new_exec(struct linux_binprm * bprm)
 	retval = de_thread(me);
 	if (retval)
 		goto out;
+	/* Guarded-attach context does not survive exec: drop any enrollment the
+	 * pre-exec image had (point back at the null record) so a setuid exec
+	 * cannot inherit a stale relevance pointer. */
+	me->uthread_context_ptr = &bpf_uthread_null_ctx;
 	/* see the comment in check_unsafe_exec() */
 	current->fs->in_exec = 0;
 	/*

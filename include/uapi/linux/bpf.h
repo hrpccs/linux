@@ -1159,6 +1159,7 @@ enum bpf_attach_type {
 	BPF_TRACE_FENTRY_MULTI,
 	BPF_TRACE_FEXIT_MULTI,
 	BPF_TRACE_FSESSION_MULTI,
+	BPF_TRACE_GUARD,		/* dedicated guard program: returns 0/1 to gate a link */
 	__MAX_BPF_ATTACH_TYPE
 };
 
@@ -1251,6 +1252,11 @@ enum bpf_perf_event_type {
 #define BPF_F_AFTER		(1U << 4)
 #define BPF_F_ID		(1U << 5)
 #define BPF_F_PREORDER		(1U << 6)
+/* Per-task guarded attach: the trampoline emits a cheap predicate before the
+ * fentry body and skips it when the current task is not enrolled/active.
+ * Tracing (fentry/fexit) links only; rejected for MODIFY_RETURN.
+ */
+#define BPF_F_GUARDED		(1U << 7)
 #define BPF_F_LINK		BPF_F_LINK /* 1 << 13 */
 
 /* If BPF_F_STRICT_ALIGNMENT is used in BPF_PROG_LOAD command, the

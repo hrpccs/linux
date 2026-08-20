@@ -1420,6 +1420,13 @@ static inline bool bpf_jit_blinding_enabled(struct bpf_prog *prog)
 		return false;
 	if (bpf_jit_harden == 1 && bpf_token_capable(prog->aux->token, CAP_BPF))
 		return false;
+	/* Guard predicates are re-JIT'd body-only by a separate mini-JIT that has
+	 * no BPF_LD case; constant blinding would inject BPF_LD_IMM64 the mini-JIT
+	 * cannot compile.  The verifier's pure-predicate gate also runs on the
+	 * unblinded stream, so blinding would make the gate audit != what executes.
+	 * Exempt guard progs from blinding. */
+	if (prog->expected_attach_type == BPF_TRACE_GUARD)
+		return false;
 
 	return true;
 }

@@ -3103,16 +3103,381 @@ static void restore_regs(const struct btf_func_model *m, u8 **prog,
 	}
 }
 
+/*
+ * Inline-JIT a BPF_TRACE_GUARD "pure predicate" body into the trampoline stream.
+ *
+ * The guard is a verifier-restricted program (see bpf_check_guard_predicate():
+ * only LDX reads + ALU + forward conditional jumps + a single EXIT, no calls,
+ * no stores, no stack).  We re-JIT just its body — no prologue/epilogue, no
+ * run-ctx — directly into the trampoline image, so it runs *before* the
+ * __bpf_prog_enter/exit entry tax.  On return r0 (rax) holds the predicate
+ * result; the caller emits `test rax,rax; je skip` to gate the body.
+ *
+ * Register contract: the caller (trampoline) has already saved the traced
+ * function's arg registers and will restore them before returning, so the
+ * guard may freely clobber BPF r0..r5 (rax,rdi,rsi,rdx,rcx,r8).  BPF r1 (rdi)
+ * is established here as the ctx pointer = [rbp - regs_off].  Guards are
+ * restricted to r0..r5 by the verifier, so no callee-saved register is touched.
+ *
+ * PROBE_MEM (0x39) loads are emitted as plain loads for now (Step 2); the
+ * extable that makes them fault-safe is added in Step 3.  A *trusted* guard
+ * (all 0x79 reads) is therefore safe to run today; a 0x39 guard must not be
+ * fed a bad pointer until Step 3.
+ *
+ * Forward conditional/unconditional jumps use a fixed rel32 form and are
+ * patched once their target offset is known (guards are acyclic/forward-only
+ * by verifier restriction, so a single pass + fixup suffices).
+ *
+ * Returns 0 on success or -EINVAL if an instruction outside the supported
+ * pure-predicate subset is encountered (defensive; the verifier should have
+ * rejected it already).
+ */
+/* Collector for guarded-attach inline PROBE_MEM loads that need an extable
+ * entry (Solution B): recorded during the guard JIT, then written into the
+ * trampoline image's extable region once the code length is known.  NULL =>
+ * Solution D (inline bounds check) instead. */
+struct bpf_tramp_exctx {
+	struct { u8 *load; u8 *after; u32 dst; } rec[16];
+	int n;
+};
+
+static int arch_bpf_jit_guard(struct bpf_prog *guard, u8 **pprog, int regs_off,
+			      struct bpf_tramp_exctx *ex)
+{
+	u8 *prog = *pprog;
+	u8 *body = prog;
+	const struct bpf_insn *insn = guard->insnsi;
+	int i, insn_cnt = guard->len;
+	/* byte offset (from `body`) of each emitted BPF insn */
+	int addrs[64];
+	/* recorded forward jumps awaiting rel32 fixup */
+	struct { u8 *rel32; int tgt; } patches[16];
+	int nr_patches = 0;
+
+	/* pure predicates are tiny; reject anything pathological */
+	if (insn_cnt > (int)ARRAY_SIZE(addrs))
+		return -EINVAL;
+
+	/* BPF r1 (rdi) = ctx pointer = [rbp - regs_off] */
+	if (!is_imm8(-regs_off))
+		EMIT3_off32(0x48, 0x8D, 0xBD, -regs_off);	/* lea rdi,[rbp-regs_off] */
+	else
+		EMIT4(0x48, 0x8D, 0x7D, -regs_off);
+	body = prog;	/* insns are counted from here */
+
+	for (i = 0; i < insn_cnt; i++) {
+		const s32 imm32 = insn[i].imm;
+		u32 code = insn[i].code;
+		u32 dst = insn[i].dst_reg;
+		u32 src = insn[i].src_reg;
+		u32 op = BPF_OP(code);
+		u32 class = BPF_CLASS(code);
+		bool is64;
+		u8 jmp_cond = 0;
+
+		if (i < (int)ARRAY_SIZE(addrs))
+			addrs[i] = prog - body;
+
+		switch (class) {
+		case BPF_LDX:
+			/* *(size*)(dst = src + off).
+			 * For PROBE_MEM (fault-safe reads of an untrusted pointer) we
+			 * emit an inline bounds check: if (src + off) is not a kernel
+			 * address, skip the load and yield dst=0 (so a bad arg pointer
+			 * makes the guard return 0 -> skip, never an oops).  This is the
+			 * cheap analogue of do_jit's PROBE_MEM check; a zero-cost
+			 * trampoline extable is the merge-grade follow-up.
+			 */
+			if (BPF_MODE(code) == BPF_PROBE_MEM ||
+			    BPF_MODE(code) == BPF_PROBE_MEMSX) {
+				if (ex) {
+					/* Solution B (trampoline extable): bare load + extable
+					 * entry; on fault ex_handler_default clears dst (ax/dx)
+					 * and resumes after the load.  No silent downgrade to the
+					 * inline-check (Solution D, which has the unmapped-kernel
+					 * oops gap): if we can't safely extable this load, FAIL. */
+					u8 *load_at;
+
+					if (ex->n >= (int)ARRAY_SIZE(ex->rec))
+						return -EINVAL;
+					if (dst != BPF_REG_0 && dst != BPF_REG_3)
+						return -EINVAL;
+					load_at = prog;
+					if (BPF_MODE(code) == BPF_PROBE_MEMSX)
+						emit_ldsx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+					else
+						emit_ldx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+					ex->rec[ex->n].load  = load_at;
+					ex->rec[ex->n].after = prog;
+					ex->rec[ex->n].dst   = dst;
+					ex->n++;
+					break;
+				}
+
+				/* --- Solution D: inline bounds check (ex==NULL only) --- */
+				{
+					u64 limit = TASK_SIZE_MAX + PAGE_SIZE - VSYSCALL_ADDR;
+					u8 *p_ja, *p_jmp, *do_load;
+
+					/* load only if (src + insn->off) > TASK_SIZE_MAX + PAGE_SIZE,
+					 * VSYSCALL carved out via unsigned overflow. */
+					emit_mov_imm64(&prog, BPF_REG_AX,
+						       (long)VSYSCALL_ADDR >> 32,
+						       (u32)(long)VSYSCALL_ADDR);
+					EMIT_mov(AUX_REG, src);
+					if (insn[i].off) {
+						maybe_emit_1mod(&prog, AUX_REG, true);
+						EMIT2_off32(0x81, add_1reg(0xC0, AUX_REG), insn[i].off);
+					}
+					maybe_emit_mod(&prog, AUX_REG, BPF_REG_AX, true);
+					EMIT2(0x29, add_2reg(0xC0, AUX_REG, BPF_REG_AX));
+					emit_mov_imm64(&prog, BPF_REG_AX,
+						       (long)limit >> 32, (u32)(long)limit);
+					maybe_emit_mod(&prog, AUX_REG, BPF_REG_AX, true);
+					EMIT2(0x39, add_2reg(0xC0, AUX_REG, BPF_REG_AX));
+					EMIT2(X86_JA, 0);
+					p_ja = prog;
+					emit_mov_imm32(&prog, false, dst, 0);
+					EMIT2(0xEB, 0);
+					p_jmp = prog;
+					do_load = prog;
+					p_ja[-1] = (u8)(do_load - p_ja);
+					if (BPF_MODE(code) == BPF_PROBE_MEMSX)
+						emit_ldsx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+					else
+						emit_ldx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+					p_jmp[-1] = (u8)(prog - p_jmp);
+				}
+			} else if (BPF_MODE(code) == BPF_MEMSX) {
+				emit_ldsx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+			} else {
+				emit_ldx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+			}
+			break;
+
+		case BPF_ALU:
+		case BPF_ALU64:
+			is64 = (class == BPF_ALU64);
+			switch (op | BPF_SRC(code)) {
+			case BPF_MOV | BPF_K:
+				emit_mov_imm32(&prog, is64, dst, imm32);
+				break;
+			case BPF_MOV | BPF_X:
+				/* Per-cpu address read (e.g. the inlined
+				 * bpf_get_current_task_btf -> current): the verifier
+				 * marks it with insn->off == BPF_ADDR_PERCPU.  We must
+				 * add the this-cpu offset via the gs: segment, exactly
+				 * like do_jit(), or we read the static (CPU0) slot.
+				 */
+				if (class == BPF_ALU64 &&
+				    insn[i].off == BPF_ADDR_PERCPU) {
+					EMIT_mov(dst, src);
+#ifdef CONFIG_SMP
+					/* add dst, gs:[this_cpu_off] */
+					EMIT2(0x65, add_1mod(0x48, dst));
+					EMIT3(0x03, add_2reg(0x04, 0, dst), 0x25);
+					EMIT((u32)(unsigned long)&this_cpu_off, 4);
+#endif
+					break;
+				}
+				emit_mov_reg(&prog, is64, dst, src);
+				break;
+			case BPF_ADD | BPF_X:
+			case BPF_SUB | BPF_X:
+			case BPF_AND | BPF_X:
+			case BPF_OR | BPF_X:
+			case BPF_XOR | BPF_X:
+				maybe_emit_mod(&prog, dst, src, is64);
+				EMIT2(simple_alu_opcodes[op], add_2reg(0xC0, dst, src));
+				break;
+			case BPF_ADD | BPF_K: case BPF_SUB | BPF_K:
+			case BPF_AND | BPF_K: case BPF_OR  | BPF_K:
+			case BPF_XOR | BPF_K: {
+				u8 b2, b3;
+
+				switch (op) {
+				case BPF_ADD:
+					b2 = 0x05;
+					b3 = 0xC0;
+					break;
+				case BPF_SUB:
+					b2 = 0x2D;
+					b3 = 0xE8;
+					break;
+				case BPF_AND:
+					b2 = 0x25;
+					b3 = 0xE0;
+					break;
+				case BPF_OR:
+					b2 = 0x0D;
+					b3 = 0xC8;
+					break;
+				case BPF_XOR:
+					b2 = 0x35;
+					b3 = 0xF0;
+					break;
+				default:
+					return -EINVAL;
+				}
+				maybe_emit_1mod(&prog, dst, is64);
+				if (is_imm8(imm32))
+					EMIT3(0x83, add_1reg(b3, dst), imm32);
+				else if (is_axreg(dst))
+					EMIT1_off32(b2, imm32);
+				else
+					EMIT2_off32(0x81, add_1reg(b3, dst), imm32);
+				break;
+			}
+			case BPF_NEG:
+				maybe_emit_1mod(&prog, dst, is64);
+				EMIT2(0xF7, add_1reg(0xD8, dst));
+				break;
+			default:
+				/* MUL/DIV/MOD/shifts/END: not yet supported for inline guards */
+				return -EINVAL;
+			}
+			break;
+
+		case BPF_JMP:
+		case BPF_JMP32:
+			is64 = (class == BPF_JMP);
+			if (op == BPF_EXIT)
+				goto done;
+
+			if (op == BPF_JA) {
+				/* unconditional forward jmp (rel32) */
+				EMIT1(0xE9);
+				if (nr_patches >= (int)ARRAY_SIZE(patches))
+					return -EINVAL;
+				patches[nr_patches].rel32 = prog;
+				patches[nr_patches].tgt = i + 1 + insn[i].off;
+				nr_patches++;
+				emit_nops(&prog, 4);
+				break;
+			}
+
+			/* compare/test, then conditional jmp */
+			if (BPF_SRC(code) == BPF_X) {
+				maybe_emit_mod(&prog, dst, src, is64);
+				if (op == BPF_JSET)
+					EMIT2(0x85, add_2reg(0xC0, dst, src));
+				else
+					EMIT2(0x39, add_2reg(0xC0, dst, src));
+			} else {
+				if (op == BPF_JSET) {
+					maybe_emit_1mod(&prog, dst, is64);
+					EMIT2_off32(0xF7, add_1reg(0xC0, dst), imm32);
+				} else if (imm32 == 0) {
+					maybe_emit_mod(&prog, dst, dst, is64);
+					EMIT2(0x85, add_2reg(0xC0, dst, dst));
+				} else {
+					maybe_emit_1mod(&prog, dst, is64);
+					if (is_imm8(imm32))
+						EMIT3(0x83, add_1reg(0xF8, dst), imm32);
+					else
+						EMIT2_off32(0x81, add_1reg(0xF8, dst), imm32);
+				}
+			}
+
+			switch (op) {
+			case BPF_JEQ:
+				jmp_cond = X86_JE;
+				break;
+			case BPF_JSET:
+			case BPF_JNE:
+				jmp_cond = X86_JNE;
+				break;
+			case BPF_JGT:
+				jmp_cond = X86_JA;
+				break;
+			case BPF_JLT:
+				jmp_cond = X86_JB;
+				break;
+			case BPF_JGE:
+				jmp_cond = X86_JAE;
+				break;
+			case BPF_JLE:
+				jmp_cond = X86_JBE;
+				break;
+			case BPF_JSGT:
+				jmp_cond = X86_JG;
+				break;
+			case BPF_JSLT:
+				jmp_cond = X86_JL;
+				break;
+			case BPF_JSGE:
+				jmp_cond = X86_JGE;
+				break;
+			case BPF_JSLE:
+				jmp_cond = X86_JLE;
+				break;
+			default:
+				return -EINVAL;
+			}
+
+			/* conditional forward jmp, rel32 (0F 8x rel32), patched below */
+			EMIT2(0x0F, jmp_cond + 0x10);
+			if (nr_patches >= (int)ARRAY_SIZE(patches))
+				return -EINVAL;
+			patches[nr_patches].rel32 = prog;
+			patches[nr_patches].tgt = i + 1 + insn[i].off;
+			nr_patches++;
+			emit_nops(&prog, 4);
+			break;
+
+		default:
+			return -EINVAL;
+		}
+	}
+
+done:
+	/* patch forward jumps now that all targets are known */
+	for (i = 0; i < nr_patches; i++) {
+		int tgt = patches[i].tgt;
+		s32 off;
+
+		/* tgt must name an actually emitted instruction: jumping into
+		 * [insn_cnt, ARRAY_SIZE(addrs)) would read uninitialized addrs[].
+		 * insn_cnt is captured before the EXIT truncation below. */
+		if (tgt < 0 || tgt >= insn_cnt || tgt >= (int)ARRAY_SIZE(addrs))
+			return -EINVAL;
+		/* rel32 is relative to the insn following the jcc */
+		off = addrs[tgt] - (patches[i].rel32 + 4 - body);
+		if (!is_simm32(off))
+			return -EINVAL;
+		*(s32 *)patches[i].rel32 = off;
+	}
+
+	*pprog = prog;
+	return 0;
+}
+
 static int invoke_bpf_prog(const struct btf_func_model *m, u8 **pprog,
 			   struct bpf_tramp_node *node, int stack_size,
 			   int run_ctx_off, bool save_ret,
-			   void *image, void *rw_image)
+			   void *image, void *rw_image,
+			   struct bpf_tramp_exctx *ex)
 {
 	u8 *prog = *pprog;
 	u8 *jmp_insn;
+	u8 *guard_skip_rel32 = NULL;
 	int ctx_cookie_off = offsetof(struct bpf_tramp_run_ctx, bpf_cookie);
 	struct bpf_prog *p = node->link->prog;
 	u64 cookie = node->cookie;
+
+	/* Guarded attach: inline the guard predicate BEFORE the entry tax. If the
+	 * guard returns 0, skip the whole program (run_ctx setup, enter, body and
+	 * exit). The guard clobbers only r0..r5 (restored by the trampoline).
+	 */
+	if (node->guard_prog) {
+		if (arch_bpf_jit_guard(node->guard_prog, &prog, stack_size, ex))
+			return -EINVAL;
+		/* test rax,rax; je <skip> (rel32, patched at end) */
+		EMIT3(0x48, 0x85, 0xC0);
+		EMIT2(0x0F, 0x84);
+		guard_skip_rel32 = prog;
+		emit_nops(&prog, 4);
+	}
 
 	/* mov rdi, cookie */
 	emit_mov_imm64(&prog, BPF_REG_1, (long) cookie >> 32, (u32) (long) cookie);
@@ -3188,6 +3553,10 @@ static int invoke_bpf_prog(const struct btf_func_model *m, u8 **pprog,
 	if (emit_rsb_call(&prog, bpf_trampoline_exit(p), image + (prog - (u8 *)rw_image)))
 		return -EINVAL;
 
+	/* patch the guard's `je skip` to here (past enter+body+exit) */
+	if (guard_skip_rel32)
+		*(s32 *)guard_skip_rel32 = prog - (guard_skip_rel32 + 4);
+
 	*pprog = prog;
 	return 0;
 }
@@ -3222,7 +3591,7 @@ static int invoke_bpf(const struct btf_func_model *m, u8 **pprog,
 		      struct bpf_tramp_nodes *tl, int stack_size,
 		      int run_ctx_off, int func_meta_off, bool save_ret,
 		      void *image, void *rw_image, u64 func_meta,
-		      int cookie_off)
+		      int cookie_off, struct bpf_tramp_exctx *ex)
 {
 	int i, cur_cookie = (cookie_off - stack_size) / 8;
 	u8 *prog = *pprog;
@@ -3234,7 +3603,7 @@ static int invoke_bpf(const struct btf_func_model *m, u8 **pprog,
 			cur_cookie--;
 		}
 		if (invoke_bpf_prog(m, &prog, tl->nodes[i], stack_size,
-				    run_ctx_off, save_ret, image, rw_image))
+				    run_ctx_off, save_ret, image, rw_image, ex))
 			return -EINVAL;
 	}
 	*pprog = prog;
@@ -3256,7 +3625,7 @@ static int invoke_bpf_mod_ret(const struct btf_func_model *m, u8 **pprog,
 	emit_stx(&prog, BPF_DW, BPF_REG_FP, BPF_REG_0, -8);
 	for (i = 0; i < tl->nr_nodes; i++) {
 		if (invoke_bpf_prog(m, &prog, tl->nodes[i], stack_size, run_ctx_off, true,
-				    image, rw_image))
+				    image, rw_image, NULL))
 			return -EINVAL;
 
 		/* mod_ret prog stored return value into [rbp - 8]. Emit:
@@ -3358,6 +3727,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	int cookie_off, cookie_cnt;
 	u8 **branches = NULL;
 	u64 func_meta;
+	struct bpf_tramp_exctx ex = {};	/* collects guard PROBE_MEM loads (Sol B) */
 	u8 *prog;
 	bool save_ret;
 
@@ -3529,7 +3899,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	if (fentry->nr_nodes) {
 		if (invoke_bpf(m, &prog, fentry, regs_off, run_ctx_off, func_meta_off,
 			       flags & BPF_TRAMP_F_RET_FENTRY_RET, image, rw_image,
-			       func_meta, cookie_off))
+			       func_meta, cookie_off, &ex))
 			return -EINVAL;
 	}
 
@@ -3596,7 +3966,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 
 	if (fexit->nr_nodes) {
 		if (invoke_bpf(m, &prog, fexit, regs_off, run_ctx_off, func_meta_off,
-			       false, image, rw_image, func_meta, cookie_off)) {
+			       false, image, rw_image, func_meta, cookie_off, NULL)) {
 			ret = -EINVAL;
 			goto cleanup;
 		}
@@ -3644,6 +4014,35 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 		ret = -EFAULT;
 		goto cleanup;
 	}
+
+	/* Solution B: write the guard's extable into the image, just after the
+	 * code.  Entries are self-relative (insn/fixup vs the entry's own addr),
+	 * so they're valid for both the rw and exec alias of the same page.  On a
+	 * faulting PROBE_MEM load, search_bpf_extables() (via the trampoline ksym)
+	 * finds the entry and ex_handler_default clears the dst reg (ax/dx) and
+	 * resumes at the insn after the load. */
+	if (im && ex.n) {
+		int ext_off = ALIGN(prog - (u8 *)rw_image, 8);
+		struct exception_table_entry *e =
+			(struct exception_table_entry *)((u8 *)rw_image + ext_off);
+
+		if ((u8 *)e + ex.n * sizeof(*e) > (u8 *)rw_image_end) {
+			ret = -EFAULT;
+			goto cleanup;
+		}
+		for (i = 0; i < ex.n; i++) {
+			e[i].insn  = (int)((long)ex.rec[i].load  - (long)&e[i].insn);
+			e[i].fixup = (int)((long)ex.rec[i].after - (long)&e[i].fixup);
+			e[i].data  = EX_TYPE_DEFAULT |
+				     (ex.rec[i].dst == BPF_REG_0 ? EX_FLAG_CLEAR_AX :
+				      ex.rec[i].dst == BPF_REG_3 ? EX_FLAG_CLEAR_DX : 0);
+		}
+		/* recorded in ascending load-addr order -> already sorted */
+		im->ksym.extable = (const struct exception_table_entry *)
+					((u8 *)image + ext_off);
+		im->ksym.num_exentries = ex.n;
+	}
+
 	ret = prog - (u8 *)rw_image + BPF_INSN_SAFETY;
 
 cleanup:
@@ -3716,7 +4115,11 @@ int arch_bpf_trampoline_size(const struct btf_func_model *m, u32 flags,
 	ret = __arch_prepare_bpf_trampoline(&im, image, image + PAGE_SIZE, image,
 					    m, flags, tnodes, func_addr);
 	bpf_jit_free_exec(image);
-	return ret;
+	if (ret < 0)
+		return ret;
+	/* reserve space for the trampoline's own extable (Solution B): up to 16
+	 * guard PROBE_MEM entries, co-located with the code (s32-relative). */
+	return ret + roundup(16 * sizeof(struct exception_table_entry), 8);
 }
 
 static int emit_bpf_dispatcher(u8 **pprog, int a, int b, s64 *progs, u8 *image, u8 *buf)

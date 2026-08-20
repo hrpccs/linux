@@ -16439,6 +16439,9 @@ static bool return_retval_range(struct bpf_verifier_env *env, struct bpf_retval_
 		case BPF_TRACE_FSESSION_MULTI:
 			*range = retval_range(0, 0);
 			break;
+		case BPF_TRACE_GUARD:
+			/* guard programs return 0 (skip) or non-zero (run) */
+			return false;
 		case BPF_TRACE_RAW_TP:
 		case BPF_MODIFY_RETURN:
 			return false;
@@ -19157,6 +19160,7 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 	case BPF_TRACE_FSESSION_MULTI:
 	case BPF_TRACE_FENTRY_MULTI:
 	case BPF_TRACE_FEXIT_MULTI:
+	case BPF_TRACE_GUARD:
 		if ((prog->expected_attach_type == BPF_TRACE_FSESSION ||
 		    prog->expected_attach_type == BPF_TRACE_FSESSION_MULTI) &&
 		    !bpf_jit_supports_fsession()) {
@@ -19769,6 +19773,155 @@ int bpf_fixup_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	return 0;
 }
 
+/*
+ * Guarded-attach predicate restriction.
+ *
+ * A BPF_TRACE_GUARD program is re-JIT'd body-only into the fentry trampoline
+ * (Goal A): it runs *before* __bpf_prog_enter/exit, with no BPF stack frame,
+ * no run-ctx, no callee-save contract, and no helper machinery.  For that to
+ * be safe the program must be a *pure predicate*: side-effect-free, leaf,
+ * non-sleeping, acyclic, terminating, and single-exit.
+ *
+ * Enforce it here on the post-verifier (final, JIT-input) insns:
+ *   - stack_depth == 0 (no BPF stack)
+ *   - no BPF_LD (no maps, no 64-bit immediates)
+ *   - only BPF_LDX reads allowed (incl. PROBE_MEM 0x39 fault-safe reads)
+ *   - no BPF_ST/BPF_STX (no stores, no atomics)
+ *   - no BPF_JMP|BPF_CALL (no helper calls, no subprogram/global-func calls,
+ *     which also rules out tail calls)
+ *   - only ALU/ALU64 and JMP/JMP32 compare/forward jumps otherwise
+ *   - no backward jumps (acyclic + terminating)
+ *   - exactly one EXIT (the trampoline emits the post-guard test once)
+ *
+ * Too strict -> cannot express real filters; too loose -> unsafe for body-only
+ * JIT.  This is the accept/reject gate that makes body-only JIT sound.
+ */
+static int bpf_check_guard_predicate(struct bpf_verifier_env *env)
+{
+	struct bpf_prog *prog = env->prog;
+	int i, exit_cnt = 0, insn_cnt = prog->len;
+
+	if (prog->expected_attach_type != BPF_TRACE_GUARD)
+		return 0;
+
+	if (prog->aux->stack_depth) {
+		verbose(env,
+			"guard program must not use the stack (stack_depth=%d)\n",
+			prog->aux->stack_depth);
+		return -EINVAL;
+	}
+
+	/* The inline mini-JIT caps at 64 insns (its addrs[] table); reject here at
+	 * load rather than at attach, and cap the number of insns a guard may have. */
+	if (insn_cnt > 64) {
+		verbose(env, "guard program too long (%d insns; max 64)\n", insn_cnt);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < insn_cnt; i++) {
+		const struct bpf_insn *insn = &prog->insnsi[i];
+		u32 dst = insn->dst_reg, src = insn->src_reg;
+		u8 code = insn->code;
+		u8 op = BPF_OP(code);
+		u8 class = BPF_CLASS(code);
+
+		/* The guard runs body-only inside the fentry trampoline, which
+		 * saves/restores only r0..r5 (the caller-saved arg registers).
+		 * Forbid ANY reference to r6..r9 (callee-saved, NOT restored by
+		 * the trampoline -> would silently corrupt the traced function),
+		 * r10 (frame ptr), or the JIT scratch regs.  Without this, a
+		 * CAP_BPF attacker (or a careless author) could write r7/r8/r9
+		 * and clobber live r13/r14/r15.
+		 */
+		if (dst > BPF_REG_5 || src > BPF_REG_5) {
+			verbose(env,
+				"guard program: reg r%u/r%u at %d not allowed (guards may use r0..r5 only)\n",
+				dst, src, i);
+			return -EINVAL;
+		}
+
+		switch (class) {
+		case BPF_LDX:
+			/* memory reads (incl. PROBE_MEM fault-safe reads) */
+			continue;
+		case BPF_ALU:
+		case BPF_ALU64:
+			/* Only the ALU ops the inline JIT (arch_bpf_jit_guard)
+			 * actually handles; reject the rest at load, not attach.
+			 */
+			switch (op) {
+			case BPF_MOV:
+				/* MOV-X: only plain (off==0) or the per-cpu-address marker
+				 * (BPF_ADDR_PERCPU) are handled.  MOVSX reuses the BPF_MOV
+				 * opcode with off in {8,16,32} — the mini-JIT would emit a
+				 * plain mov and lose the sign-extension, so reject it. */
+				if (BPF_SRC(code) == BPF_X &&
+				    insn->off != 0 && insn->off != BPF_ADDR_PERCPU) {
+					verbose(env,
+						"guard program: MOVSX/unexpected MOV off %d at %d not supported\n",
+						insn->off, i);
+					return -EINVAL;
+				}
+				continue;
+			case BPF_ADD: case BPF_SUB:
+			case BPF_AND: case BPF_OR:  case BPF_XOR:
+			case BPF_NEG:
+				continue;
+			default:
+				verbose(env,
+					"guard program: ALU op 0x%x at %d not supported inline\n",
+					op, i);
+				return -EINVAL;
+			}
+		case BPF_JMP:
+		case BPF_JMP32:
+			if (class == BPF_JMP && op == BPF_CALL) {
+				verbose(env,
+					"guard program: call insn at %d not allowed\n",
+					i);
+				return -EINVAL;
+			}
+			if (class == BPF_JMP && op == BPF_EXIT) {
+				exit_cnt++;
+				continue;
+			}
+			/* BPF_JA or conditional compare: forward-only */
+			if (insn->off < 0) {
+				verbose(env,
+					"guard program: backward jump at %d not allowed\n",
+					i);
+				return -EINVAL;
+			}
+			continue;
+		case BPF_LD:
+			verbose(env,
+				"guard program: BPF_LD insn at %d not allowed\n",
+				i);
+			return -EINVAL;
+		case BPF_ST:
+		case BPF_STX:
+			verbose(env,
+				"guard program: store insn at %d not allowed\n",
+				i);
+			return -EINVAL;
+		default:
+			verbose(env,
+				"guard program: insn class 0x%x at %d not allowed\n",
+				class, i);
+			return -EINVAL;
+		}
+	}
+
+	if (exit_cnt != 1) {
+		verbose(env,
+			"guard program must have exactly one EXIT insn (found %d)\n",
+			exit_cnt);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 	      struct bpf_log_attr *attr_log)
 {
@@ -20028,13 +20181,26 @@ skip_full_check:
 
 	adjust_btf_func(env);
 
+	if (ret == 0)
+		ret = bpf_check_guard_predicate(env);
+
 	/* extension progs temporarily inherit the attach_type of their targets
 	   for verification purposes, so set it back to zero before returning
 	 */
 	if (env->prog->type == BPF_PROG_TYPE_EXT)
 		env->prog->expected_attach_type = 0;
 
-	env->prog = __bpf_prog_select_runtime(env, env->prog, &ret);
+	/* __bpf_prog_select_runtime() overwrites *err on success, so a guard
+	 * rejection from bpf_check_guard_predicate() (run above, before JIT)
+	 * must be carried across JIT and restored afterwards.
+	 */
+	{
+		int guard_reject = ret;
+
+		env->prog = __bpf_prog_select_runtime(env, env->prog, &ret);
+		if (guard_reject)
+			ret = guard_reject;
+	}
 
 err_release_maps:
 	if (ret)
