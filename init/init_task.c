@@ -161,6 +161,9 @@ struct task_struct init_task __aligned(L1_CACHE_BYTES) = {
 	RCU_POINTER_INITIALIZER(real_cred, &init_cred),
 	RCU_POINTER_INITIALIZER(cred, &init_cred),
 	.comm		= INIT_TASK_COMM,
+#ifdef CONFIG_BPF_SYSCALL
+	.uthread_context_ptr = &bpf_uthread_null_ctx,
+#endif
 	.thread		= INIT_THREAD,
 	.fs		= &init_fs,
 	.files		= &init_files,
