@@ -3196,21 +3196,36 @@ static int arch_bpf_jit_guard(struct bpf_prog *guard, u8 **pprog, int regs_off,
 					 * and resumes after the load.  No silent downgrade to the
 					 * inline-check (Solution D, which has the unmapped-kernel
 					 * oops gap): if we can't safely extable this load, FAIL. */
+					u32 load_dst = dst, load_src = src;
 					u8 *load_at;
 
 					if (ex->n >= (int)ARRAY_SIZE(ex->rec))
 						return -EINVAL;
-					if (dst != BPF_REG_0 && dst != BPF_REG_3)
-						return -EINVAL;
+					/* EX_TYPE_DEFAULT can clear only AX/DX.  For another
+					 * BPF destination, bridge the faulting load through AX
+					 * while preserving the predicate's original r0 in the
+					 * JIT-private AUX register. */
+					if (dst != BPF_REG_0 && dst != BPF_REG_3) {
+						EMIT_mov(AUX_REG, BPF_REG_0);
+						if (src == BPF_REG_0)
+							load_src = AUX_REG;
+						load_dst = BPF_REG_0;
+					}
 					load_at = prog;
 					if (BPF_MODE(code) == BPF_PROBE_MEMSX)
-						emit_ldsx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+						emit_ldsx(&prog, BPF_SIZE(code), load_dst,
+							  load_src, insn[i].off);
 					else
-						emit_ldx(&prog, BPF_SIZE(code), dst, src, insn[i].off);
+						emit_ldx(&prog, BPF_SIZE(code), load_dst,
+							 load_src, insn[i].off);
 					ex->rec[ex->n].load  = load_at;
 					ex->rec[ex->n].after = prog;
-					ex->rec[ex->n].dst   = dst;
+					ex->rec[ex->n].dst   = load_dst;
 					ex->n++;
+					if (load_dst != dst) {
+						EMIT_mov(dst, BPF_REG_0);
+						EMIT_mov(BPF_REG_0, AUX_REG);
+					}
 					break;
 				}
 
