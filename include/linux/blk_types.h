@@ -13,6 +13,7 @@
 #include <linux/rw_hint.h>
 
 struct bio_set;
+struct bpf_uthread_ctx;
 struct bio;
 struct bio_integrity_payload;
 struct page;
@@ -209,6 +210,9 @@ typedef unsigned int blk_qc_t;
  */
 struct bio {
 	struct bio		*bi_next;	/* request queue link */
+	/* Causal context of the task that created this I/O. */
+	struct bpf_uthread_ctx	*uthread_context_ptr;
+	__u8			uthread_context_valid;
 	struct block_device	*bi_bdev;
 	blk_opf_t		bi_opf;		/* bottom bits REQ_OP, top bits
 						 * req_flags.

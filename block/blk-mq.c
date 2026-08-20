@@ -690,6 +690,7 @@ struct request *blk_mq_alloc_request(struct request_queue *q, blk_opf_t opf,
 	rq->phys_gap_bit = 0;
 	rq->__sector = (sector_t) -1;
 	rq->bio = rq->biotail = NULL;
+	rq->uthread_context_valid = 0;
 	return rq;
 out_queue_exit:
 	blk_queue_exit(q);
@@ -771,6 +772,7 @@ struct request *blk_mq_alloc_request_hctx(struct request_queue *q,
 	rq->phys_gap_bit = 0;
 	rq->__sector = (sector_t) -1;
 	rq->bio = rq->biotail = NULL;
+	rq->uthread_context_valid = 0;
 	return rq;
 
 out_queue_exit:
@@ -2660,6 +2662,7 @@ static void blk_mq_bio_to_request(struct request *rq, struct bio *bio,
 		rq->cmd_flags |= REQ_FAILFAST_MASK;
 
 	rq->bio = rq->biotail = bio;
+	rq->uthread_context_valid = bio->uthread_context_valid;
 	rq->__sector = bio->bi_iter.bi_sector;
 	rq->__data_len = bio->bi_iter.bi_size;
 	rq->phys_gap_bit = bio->bi_bvec_gap_bit;

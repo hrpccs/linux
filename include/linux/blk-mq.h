@@ -121,6 +121,8 @@ struct request {
 
 	struct bio *bio;
 	struct bio *biotail;
+	/* OR of causal relevance across every bio merged into this request. */
+	__u8 uthread_context_valid;
 
 	union {
 		struct list_head queuelist;

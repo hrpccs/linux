@@ -218,6 +218,10 @@ void bio_init(struct bio *bio, struct block_device *bdev, struct bio_vec *table,
 	      unsigned short max_vecs, blk_opf_t opf)
 {
 	bio->bi_next = NULL;
+#ifdef CONFIG_BPF_SYSCALL
+	bio->uthread_context_ptr = current->uthread_context_ptr;
+	bio->uthread_context_valid = current->uthread_context_ptr->valid;
+#endif
 	bio->bi_bdev = bdev;
 	bio->bi_opf = opf;
 	bio->bi_flags = 0;
@@ -276,6 +280,8 @@ void bio_reset(struct bio *bio, struct block_device *bdev, blk_opf_t opf)
 	struct bio_vec          *bv = bio->bi_io_vec;
 
 	bio_uninit(bio);
+	/* BIO_RESET_BYTES covers uthread_context_ptr/valid (offsets 8..16),
+	 * so a reset bio correctly starts unselected. */
 	memset(bio, 0, BIO_RESET_BYTES);
 	atomic_set(&bio->__bi_remaining, 1);
 	bio->bi_io_vec = bv;
@@ -897,6 +903,8 @@ struct bio *bio_alloc_clone(struct block_device *bdev, struct bio *bio_src,
 	bio = bio_alloc_bioset(bdev, 0, bio_src->bi_opf, gfp, bs);
 	if (!bio)
 		return NULL;
+	bio->uthread_context_ptr = bio_src->uthread_context_ptr;
+	bio->uthread_context_valid = bio_src->uthread_context_valid;
 
 	if (__bio_clone(bio, bio_src, gfp) < 0) {
 		bio_put(bio);
@@ -924,6 +932,8 @@ int bio_init_clone(struct block_device *bdev, struct bio *bio,
 	int ret;
 
 	bio_init(bio, bdev, bio_src->bi_io_vec, 0, bio_src->bi_opf);
+	bio->uthread_context_ptr = bio_src->uthread_context_ptr;
+	bio->uthread_context_valid = bio_src->uthread_context_valid;
 	ret = __bio_clone(bio, bio_src, gfp);
 	if (ret)
 		bio_uninit(bio);

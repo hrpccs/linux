@@ -836,6 +836,7 @@ static struct request *attempt_merge(struct request_queue *q,
 						     req->phys_gap_bit));
 	req->biotail->bi_next = next->bio;
 	req->biotail = next->biotail;
+	req->uthread_context_valid |= next->uthread_context_valid;
 
 	req->__data_len += blk_rq_bytes(next);
 
@@ -962,6 +963,7 @@ enum bio_merge_status bio_attempt_back_merge(struct request *req,
 	req->biotail->bi_next = bio;
 	req->biotail = bio;
 	req->__data_len += bio->bi_iter.bi_size;
+	req->uthread_context_valid |= bio->uthread_context_valid;
 
 	bio_crypt_free_ctx(bio);
 
@@ -998,6 +1000,8 @@ static enum bio_merge_status bio_attempt_front_merge(struct request *req,
 	bio->bi_next = req->bio;
 	req->bio = bio;
 
+	req->uthread_context_valid |= bio->uthread_context_valid;
+
 	req->__sector = bio->bi_iter.bi_sector;
 	req->__data_len += bio->bi_iter.bi_size;
 
@@ -1023,6 +1027,7 @@ static enum bio_merge_status bio_attempt_discard_merge(struct request_queue *q,
 	req->biotail->bi_next = bio;
 	req->biotail = bio;
 	req->__data_len += bio->bi_iter.bi_size;
+	req->uthread_context_valid |= bio->uthread_context_valid;
 	req->nr_phys_segments = segments + 1;
 
 	blk_account_io_merge_bio(req);
