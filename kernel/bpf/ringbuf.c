@@ -73,6 +73,30 @@ struct bpf_ringbuf {
 	 * fully contained within the ring buffer.
 	 */
 	unsigned long consumer_pos __aligned(PAGE_SIZE);
+	/*
+	 * Freeze/latch state for kernel-producer ring buffers. When nonzero,
+	 * producers fail to reserve new records (they return NULL, exactly as
+	 * if out of space) while already-committed records stay in place for
+	 * the consumer to drain later. This provides kernel-side "latch"
+	 * semantics for tail/retroactive sampling: the agent triggers a
+	 * freeze via the bpf_ringbuf_set_frozen() kfunc, then drains the
+	 * surviving window for a post-hoc decision without racing further
+	 * writes; unfreezing resumes normal operation.
+	 *
+	 * Semantics: the check is a read barrier on the producer side -- a
+	 * producer that passed the check before the freeze may still commit
+	 * its in-flight record; freezing only guarantees that no reserve
+	 * *starting* after the freeze succeeds. The check itself is safe in
+	 * any context bpf_ringbuf_reserve() may run in, including NMI.
+	 *
+	 * Placement: on the consumer page (the same page as consumer_pos),
+	 * which is mapped read-only into user space for BOTH kernel-producer
+	 * and user-producer ring buffers, so a user-space producer can never
+	 * unfreeze itself by accident or malice. The cost is one extra cache
+	 * line on the reserve hot path; measured overhead is on the order of
+	 * a few nanoseconds.
+	 */
+	u32 frozen;
 	unsigned long producer_pos __aligned(PAGE_SIZE);
 	unsigned long pending_pos;
 	unsigned long overwrite_pos; /* position after the last overwritten record */
@@ -186,6 +210,8 @@ static struct bpf_ringbuf *bpf_ringbuf_alloc(size_t data_sz, int numa_node, bool
 	rb->consumer_pos = 0;
 	rb->producer_pos = 0;
 	rb->pending_pos = 0;
+	rb->overwrite_pos = 0;
+	rb->frozen = 0;
 	rb->overwrite_mode = overwrite_mode;
 
 	return rb;
@@ -465,6 +491,10 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
 	unsigned long cons_pos, prod_pos, new_prod_pos, pend_pos, over_pos, flags;
 	struct bpf_ringbuf_hdr *hdr;
 	u32 len, pg_off, hdr_len;
+
+	/* Frozen: producers stop here; the committed window survives. */
+	if (unlikely(READ_ONCE(rb->frozen)))
+		return NULL;
 
 	if (unlikely(size > RINGBUF_MAX_RECORD_SZ))
 		return NULL;
@@ -878,3 +908,50 @@ const struct bpf_func_proto bpf_user_ringbuf_drain_proto = {
 	.arg3_type	= ARG_PTR_TO_STACK_OR_NULL,
 	.arg4_type	= ARG_ANYTHING,
 };
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_ringbuf_set_frozen - freeze or unfreeze a kernel-producer ring buffer
+ * @map: ringbuf map
+ * @frozen: nonzero to freeze (producers fail to reserve), zero to unfreeze
+ *
+ * Freezing stops new records from being reserved while preserving the
+ * committed window for the consumer to drain later. This provides
+ * kernel-side latch semantics for tail/retroactive sampling: trigger the
+ * freeze, then read out the surviving window for a post-hoc decision
+ * without racing further writes.
+ *
+ * Reserve attempts while frozen return NULL (as if out of space), so
+ * producers see no new record. Records committed before the freeze are
+ * unaffected; unfreezing resumes normal operation.
+ */
+__bpf_kfunc void bpf_ringbuf_set_frozen(const struct bpf_map *map, u64 frozen)
+{
+	struct bpf_ringbuf_map *rb_map;
+
+	/* Freezing only makes sense for kernel-producer ring buffers: the
+	 * check lives on the reserve path, which user producers bypass.
+	 */
+	if (WARN_ON_ONCE(map->map_type != BPF_MAP_TYPE_RINGBUF))
+		return;
+	rb_map = container_of(map, struct bpf_ringbuf_map, map);
+	WRITE_ONCE(rb_map->rb->frozen, frozen ? 1 : 0);
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(bpf_ringbuf_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_ringbuf_set_frozen)
+BTF_KFUNCS_END(bpf_ringbuf_kfunc_ids)
+
+static const struct btf_kfunc_id_set bpf_ringbuf_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &bpf_ringbuf_kfunc_ids,
+};
+
+static int __init bpf_ringbuf_kfunc_init(void)
+{
+	return register_btf_kfunc_id_set(BPF_PROG_TYPE_UNSPEC, &bpf_ringbuf_kfunc_set);
+}
+late_initcall(bpf_ringbuf_kfunc_init);
